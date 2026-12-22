@@ -3,9 +3,6 @@ using OpenTelemetry.Logs;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
-using OrderOrchestrator.Application.Interfaces;
-using OrderOrchestrator.Domain.Interfaces;
-using OrderOrchestrator.Infrastructure.Messaging;
 using OrderOrchestrator.Infrastructure.Observability;
 using OrderOrchestrator.Infrastructure.Persistence;
 using OrderOrchestrator.Infrastructure.Persistence.Repositories;
@@ -15,7 +12,7 @@ var builder = Host.CreateApplicationBuilder(args);
 
 const string serviceName = "inventory-worker";
 const string serviceVersion = "1.0.0";
-var otlpEndpoint = builder.Configuration["OpenTelemetry:OtlpEndpoint"] ?? "http://localhost:4317";
+var otlpEndpoint = builder.Configuration["OpenTelemetry:OtlpEndpoint"];
 
 var connectionString = builder.Configuration.GetConnectionString("DefaultConnection")
     ?? throw new InvalidOperationException("Connection string 'DefaultConnection' não encontrada.");
@@ -27,10 +24,7 @@ builder.Services.AddDbContext<AppDbContext>(options =>
 });
 
 // Injeção de Dependências
-builder.Services.AddScoped<IOrderRepository, OrderRepository>();
-builder.Services.AddScoped<IInventoryRepository, InventoryRepository>();
-builder.Services.AddScoped<INotificationLogRepository, NotificationLogRepository>();
-builder.Services.AddSingleton<IEventPublisher, RabbitMqPublisher>();
+builder.Services.AddScoped<InventoryRepository>();
 
 // Registrar o Hosted Service exclusivo do Worker de Estoque
 builder.Services.AddHostedService<InventoryWorker>();
@@ -47,7 +41,8 @@ builder.Logging.AddOpenTelemetry(logging =>
     logging.SetResourceBuilder(resourceBuilder);
     logging.IncludeFormattedMessage = true;
     logging.IncludeScopes = true;
-    logging.AddOtlpExporter(opt => opt.Endpoint = new Uri(otlpEndpoint));
+    if (!string.IsNullOrWhiteSpace(otlpEndpoint))
+        logging.AddOtlpExporter(opt => opt.Endpoint = new Uri(otlpEndpoint));
 });
 
 // Configuração do OpenTelemetry Traces e Metrics
@@ -61,15 +56,17 @@ builder.Services.AddOpenTelemetry()
             {
                 options.RecordException = true;
             })
-            .AddHttpClientInstrumentation()
-            .AddOtlpExporter(opt => opt.Endpoint = new Uri(otlpEndpoint));
+            .AddHttpClientInstrumentation();
+        if (!string.IsNullOrWhiteSpace(otlpEndpoint))
+            tracing.AddOtlpExporter(opt => opt.Endpoint = new Uri(otlpEndpoint));
     })
     .WithMetrics(metrics =>
     {
         metrics
             .SetResourceBuilder(resourceBuilder)
-            .AddMeter(TelemetryConstants.InventoryMeterName)
-            .AddOtlpExporter(opt => opt.Endpoint = new Uri(otlpEndpoint));
+            .AddMeter(TelemetryConstants.InventoryMeterName);
+        if (!string.IsNullOrWhiteSpace(otlpEndpoint))
+            metrics.AddOtlpExporter(opt => opt.Endpoint = new Uri(otlpEndpoint));
     });
 
 var host = builder.Build();

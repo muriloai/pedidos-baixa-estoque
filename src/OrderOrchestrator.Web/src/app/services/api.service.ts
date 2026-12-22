@@ -1,7 +1,7 @@
 import { Injectable, inject } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { Observable } from 'rxjs';
-import { Order, Inventory, NotificationLog, CreateOrderRequest, CreateOrderResponse } from '../models';
+import { Order, Inventory, NotificationLog, CreateOrderRequest, CreateOrderResponse, DemoStatus } from '../models';
 
 @Injectable({
   providedIn: 'root'
@@ -54,7 +54,7 @@ export class ApiService {
     return this.http.post(`${this.baseUrl}/demo/faults/post-commit-crash?enable=${enable}`, {});
   }
 
-  getDemoStatus(): Observable<any> {
-    return this.http.get(`${this.baseUrl}/demo/status`);
+  getDemoStatus(): Observable<DemoStatus> {
+    return this.http.get<DemoStatus>(`${this.baseUrl}/demo/status`);
   }
 }

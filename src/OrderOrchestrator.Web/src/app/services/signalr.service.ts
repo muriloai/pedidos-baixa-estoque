@@ -1,7 +1,15 @@
 import { Injectable, inject, signal } from '@angular/core';
 import * as signalR from '@microsoft/signalr';
 import { ToastService } from './toast.service';
-import { PubSubLogEntry, DidacticStepInfo } from '../models';
+import {
+  PubSubLogEntry,
+  DidacticStepInfo,
+  TrackedOrderSummary,
+  DemoStatus,
+  Order,
+  OrderStatus,
+  formatOrderId
+} from '../models';
 
 export interface MessageCounters {
   published: number;
@@ -32,24 +40,77 @@ export class SignalRService {
 
   readonly activeNode = signal<string | null>(null);
   readonly logs = signal<PubSubLogEntry[]>([]);
+  readonly selectedOrderId = signal<string | null>(null);
+  readonly lastTrackedOrder = signal<TrackedOrderSummary | null>(null);
+  readonly demoStatus = signal<DemoStatus | null>(null);
 
   readonly orderEventTrigger = signal<number>(0);
   readonly inventoryEventTrigger = signal<number>(0);
   readonly notificationEventTrigger = signal<number>(0);
+  readonly demoStatusTrigger = signal<number>(0);
 
-  // Didactic Step-by-Step Pacing signals
-  readonly delaySeconds = signal<number>(5);
+  readonly delaySeconds = signal<number>(2);
   readonly isPlaying = signal<boolean>(false);
   readonly currentStep = signal<DidacticStepInfo | null>(null);
   readonly pendingStepsCount = signal<number>(0);
   readonly pendingOrderIds = signal<Set<string>>(new Set());
 
+  private seenProcessedEventIds = new Set<string>();
+  private seenSignalRInventoryOrders = new Set<string>();
   private stepQueue: EnqueuedStep[] = [];
   private isProcessingQueue = false;
   private abortCurrentTimer = false;
 
   isOrderPending(orderId: string): boolean {
     return this.pendingOrderIds().has(orderId);
+  }
+
+  selectOrder(orderId: string | null): void {
+    this.selectedOrderId.set(orderId);
+  }
+
+  setDemoStatus(status: DemoStatus): void {
+    this.demoStatus.set(status);
+    if (status.recentProcessedEvents?.length) {
+      let newObserved = 0;
+      for (const ev of status.recentProcessedEvents) {
+        const key = `${ev.consumerName}:${ev.eventId}`;
+        if (!this.seenProcessedEventIds.has(key)) {
+          this.seenProcessedEventIds.add(key);
+          if (!this.seenSignalRInventoryOrders.has(ev.orderId)) {
+            newObserved++;
+          }
+        }
+      }
+      if (newObserved > 0) {
+        this.counters.update(c => ({ ...c, inventoryProcessed: c.inventoryProcessed + newObserved }));
+      }
+    }
+  }
+
+  reconcileOrders(orders: Order[]): void {
+    const activeStepOrderId = this.currentStep()?.orderId;
+    const pendingSet = this.pendingOrderIds();
+    let changed = false;
+    const next = new Set(pendingSet);
+
+    for (const order of orders) {
+      if (order.id === activeStepOrderId) continue;
+      const statusText = String(order.status).toLowerCase();
+      const isSettled =
+        order.status === OrderStatus.Processed ||
+        order.status === OrderStatus.Failed ||
+        statusText === 'processed' ||
+        statusText === 'failed';
+      if (isSettled && next.has(order.id)) {
+        next.delete(order.id);
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.pendingOrderIds.set(next);
+    }
   }
 
   setDelay(seconds: number): void {
@@ -70,8 +131,8 @@ export class SignalRService {
 
     this.connectionStatus.set('connecting');
 
-    const baseUrl = (typeof window !== 'undefined' && window.location.port !== '4200' && window.location.port !== '') 
-      ? window.location.origin 
+    const baseUrl = (typeof window !== 'undefined' && window.location.port !== '4200' && window.location.port !== '')
+      ? window.location.origin
       : 'http://localhost:5000';
 
     this.hubConnection = new signalR.HubConnectionBuilder()
@@ -89,7 +150,6 @@ export class SignalRService {
       .start()
       .then(() => {
         this.connectionStatus.set('connected');
-        this.toast.success('SignalR Conectado', 'Conexão em tempo real estabelecida com o backend!');
       })
       .catch((err) => {
         this.connectionStatus.set('disconnected');
@@ -99,7 +159,7 @@ export class SignalRService {
     this.hubConnection.onreconnecting(() => this.connectionStatus.set('connecting'));
     this.hubConnection.onreconnected(() => {
       this.connectionStatus.set('connected');
-      this.toast.info('SignalR Reconectado', 'A transmissão de eventos em tempo real foi restaurada.');
+      this.toast.info('Conexão restaurada', 'Canal em tempo real reconectado.');
     });
     this.hubConnection.onclose(() => this.connectionStatus.set('disconnected'));
   }
@@ -161,46 +221,46 @@ export class SignalRService {
   }
 
   private async executeStep(step: EnqueuedStep): Promise<void> {
-    const shortId = step.orderId.substring(0, 8);
+    const shortId = formatOrderId(step.orderId);
 
     if (step.type === 'publish') {
-      // 1. Mark order as pending in didactic state
       this.pendingOrderIds.update(set => {
         const next = new Set(set);
         next.add(step.orderId);
         return next;
       });
 
-      // 2. Increment counters
       this.counters.update(c => ({ ...c, published: c.published + 1 }));
+      this.selectedOrderId.set(step.orderId);
+      this.lastTrackedOrder.set({
+        orderId: step.orderId,
+        customerName: step.data.customerName,
+        productInfo: `${step.data.quantity}x ${step.data.productId}`,
+        routingKey: step.data.routingKey || 'order.created',
+        stageLabel: 'Publicado na fila',
+        updatedAt: new Date()
+      });
 
-      // 3. Add to live console log
       this.addLog({
         id: Math.random().toString(36).substring(2, 9),
+        orderId: step.orderId,
         stage: 'exchange',
         routingKey: step.data.routingKey || 'order.created',
-        description: `[Etapa 1/3] Pedido #${shortId} registrado como 'Pendente' e publicado na Topic Exchange 'order-events' (${step.data.quantity}x ${step.data.productId})`,
+        description: `Pedido ${shortId} publicado em order-events (${step.data.quantity}x ${step.data.productId}).`,
         data: step.data,
         timestamp: new Date()
       });
 
-      // 4. Toast notification
-      this.toast.info(
-        'Etapa 1/3: Publicação no RabbitMQ',
-        `Pedido #${shortId} (${step.data.customerName}) registrado no SQL Server como 'Pendente' e despachado na Topic Exchange 'order-events' [key: ${step.data.routingKey}].`
-      );
-
-      // 5. Trigger order table reload so order appears as 'Pendente'
       this.orderEventTrigger.update(v => v + 1);
+      this.demoStatusTrigger.update(v => v + 1);
 
-      // 6. Run visual timer (e.g. 5 seconds)
       await this.runStepTimer({
         orderId: step.orderId,
         stepNumber: 1,
         totalSteps: 3,
-        title: 'Etapa 1 de 3: Publicação na Topic Exchange (order-events)',
-        stageName: 'PRODUCER & TOPIC EXCHANGE',
-        description: `O endpoint POST /orders gravou o pedido #${shortId} no SQL Server como 'Pendente' e publicou a mensagem com routing key '${step.data.routingKey}'. A exchange está avaliando as routing keys para entregar o evento às filas bound.`,
+        title: 'Publicação na exchange',
+        stageName: 'POST /orders → order-events',
+        description: `Pedido ${shortId} gravado como pendente e encaminhado às filas vinculadas.`,
         nodeId1: 'producer',
         nodeId2: 'exchange',
         subStage1: 'producer_transit',
@@ -213,57 +273,60 @@ export class SignalRService {
         productInfo: `${step.data.quantity}x ${step.data.productId}`,
         rawPayload: step.data
       });
-
     } else if (step.type === 'inventory') {
-      // 1. Remove order from pending set (now processed or failed)
       this.pendingOrderIds.update(set => {
         const next = new Set(set);
         next.delete(step.orderId);
         return next;
       });
 
-      // 2. Increment counters
+      this.seenSignalRInventoryOrders.add(step.orderId);
       this.counters.update(c => ({ ...c, inventoryProcessed: c.inventoryProcessed + 1 }));
-
       const isSuccess = step.data.success === true;
 
-      // 3. Add to live console log
+      this.lastTrackedOrder.set({
+        orderId: step.orderId,
+        productInfo: `${step.data.productId} · saldo ${step.data.remainingStock} un`,
+        routingKey: 'order.created',
+        stageLabel: isSuccess ? 'Baixa concluída' : 'Rejeitado por saldo',
+        updatedAt: new Date()
+      });
+
       this.addLog({
         id: Math.random().toString(36).substring(2, 9),
+        orderId: step.orderId,
         stage: 'inventory_worker',
         routingKey: 'order.created',
-        description: `[Etapa 2/3] InventoryWorker: ${step.data.message || 'Processamento de estoque concluído'} (Pedido #${shortId})`,
+        description: `Pedido ${shortId}: ${step.data.message || 'Baixa processada'}`,
         data: step.data,
         timestamp: new Date()
       });
 
-      // 4. Toast notification
       if (isSuccess) {
         this.toast.success(
-          'Etapa 2/3: Estoque Atualizado',
-          `InventoryWorker consumiu 'inventory-queue'. Saldo de ${step.data.productId}: ${step.data.remainingStock} un. Pedido #${shortId} alterado para 'Processado'.`
+          `Estoque atualizado (${step.data.productId})`,
+          `Pedido ${shortId} processado. Saldo atual: ${step.data.remainingStock} un.`
         );
       } else {
         this.toast.warning(
-          'Etapa 2/3: Falha de Estoque',
-          `InventoryWorker consumiu 'inventory-queue'. Estoque insuficiente para ${step.data.productId}. Pedido #${shortId} alterado para 'Falha'.`
+          `Saldo insuficiente (${step.data.productId})`,
+          `Pedido ${shortId} marcado com falha.`
         );
       }
 
-      // 5. Trigger inventory cards and orders table reload
       this.inventoryEventTrigger.update(v => v + 1);
       this.orderEventTrigger.update(v => v + 1);
+      this.demoStatusTrigger.update(v => v + 1);
 
-      // 6. Run visual timer (e.g. 5 seconds)
       await this.runStepTimer({
         orderId: step.orderId,
         stepNumber: 2,
         totalSteps: 3,
-        title: 'Etapa 2 de 3: Consumo da Fila de Estoque (inventory-queue)',
-        stageName: 'FILA 1 & INVENTORY WORKER',
+        title: 'Baixa no estoque',
+        stageName: 'inventory-queue → InventoryWorker',
         description: isSuccess
-          ? `A mensagem foi bufferizada em 'inventory-queue' e puxada pelo InventoryWorker. O worker deduziu o estoque no SQL Server e marcou o pedido #${shortId} como 'Processado'.`
-          : `O InventoryWorker detectou saldo insuficiente para ${step.data.productId}. O pedido #${shortId} foi atualizado para 'Falha'.`,
+          ? `InventoryWorker descontou ${step.data.quantity}x ${step.data.productId} e confirmou o pedido ${shortId}.`
+          : `Saldo insuficiente para ${step.data.productId}. Pedido ${shortId} marcado com falha.`,
         nodeId1: 'inventory_queue',
         nodeId2: 'inventory_worker',
         subStage1: 'inventory_buffering',
@@ -274,41 +337,42 @@ export class SignalRService {
         remainingStock: step.data.remainingStock,
         success: isSuccess,
         message: step.data.message,
-        productInfo: `${step.data.productId} (Saldo: ${step.data.remainingStock})`,
+        productInfo: `${step.data.productId} (saldo ${step.data.remainingStock})`,
         rawPayload: step.data
       });
-
     } else if (step.type === 'notification') {
-      // 1. Increment counters
       this.counters.update(c => ({ ...c, notificationProcessed: c.notificationProcessed + 1 }));
 
-      // 2. Add to live console log
+      this.lastTrackedOrder.set({
+        orderId: step.orderId,
+        customerName: step.data.customerName,
+        routingKey: 'order.#',
+        stageLabel: 'Notificação registrada',
+        updatedAt: new Date()
+      });
+
       this.addLog({
         id: Math.random().toString(36).substring(2, 9),
+        orderId: step.orderId,
         stage: 'notification_worker',
         routingKey: 'order.#',
-        description: `[Etapa 3/3] NotificationWorker: Notificação emitida para ${step.data.customerName} via wildcard 'order.#' (Pedido #${shortId})`,
+        description: `Pedido ${shortId}: notificação gravada para ${step.data.customerName}.`,
         data: step.data,
         timestamp: new Date()
       });
 
-      // 3. Toast notification
-      this.toast.info(
-        'Etapa 3/3: Notificação Gerada',
-        `NotificationWorker consumiu 'notification-queue' (binding curinga order.#). E-mail emitido para ${step.data.customerName} e salvo na tabela NotificationLogs.`
-      );
-
-      // 4. Trigger notifications feed reload
       this.notificationEventTrigger.update(v => v + 1);
+      this.orderEventTrigger.update(v => v + 1);
+      this.inventoryEventTrigger.update(v => v + 1);
+      this.demoStatusTrigger.update(v => v + 1);
 
-      // 5. Run visual timer (e.g. 5 seconds)
       await this.runStepTimer({
         orderId: step.orderId,
         stepNumber: 3,
         totalSteps: 3,
-        title: 'Etapa 3 de 3: Consumo da Fila de Notificações (notification-queue)',
-        stageName: 'FILA 2 & NOTIFICATION WORKER',
-        description: `A mensagem foi bufferizada em 'notification-queue' (binding curinga 'order.#') e consumida pelo NotificationWorker, que registrou o envio de e-mail ao cliente na tabela NotificationLogs.`,
+        title: 'Registro de notificação',
+        stageName: 'notification-queue → NotificationWorker',
+        description: `NotificationWorker gravou o aviso do pedido ${shortId} para ${step.data.customerName}.`,
         nodeId1: 'notification_queue',
         nodeId2: 'notification_worker',
         subStage1: 'notification_buffering',
@@ -318,12 +382,6 @@ export class SignalRService {
         message: step.data.message,
         rawPayload: step.data
       });
-
-      // 6. Cycle completion toast
-      this.toast.success(
-        'Ciclo EDA Concluído',
-        `Todas as 3 etapas do fluxo de mensageria foram finalizadas com sucesso para o pedido #${shortId}!`
-      );
     }
   }
 
@@ -413,4 +471,3 @@ export class SignalRService {
     });
   }
 }
-

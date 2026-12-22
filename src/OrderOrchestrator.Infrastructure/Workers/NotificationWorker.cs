@@ -127,7 +127,7 @@ public class NotificationWorker : BackgroundService
                                 activity.SetTag("event.id", orderCreated.EventId.ToString());
                             }
 
-                            var notificationMessage = $"Notificação de pedido: Cliente {orderCreated.CustomerName}, seu pedido #{orderCreated.OrderId} de {orderCreated.Quantity}x {orderCreated.ProductId} (Total: R$ {orderCreated.TotalAmount:F2}) foi recebido e está em processamento.";
+                            var notificationMessage = $"Pedido #{orderCreated.OrderId} ({orderCreated.CustomerName}): {orderCreated.Quantity}x {orderCreated.ProductId} no valor de R$ {orderCreated.TotalAmount:F2} recebido para processamento.";
 
                             _logger.LogInformation(
                                 "[NotificationWorker] Enviando e-mail para {Customer}: \"{Message}\" [TraceId: {TraceId}, SpanId: {SpanId}]",

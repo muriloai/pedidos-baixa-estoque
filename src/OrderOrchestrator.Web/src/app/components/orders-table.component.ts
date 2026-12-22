@@ -1,97 +1,131 @@
-import { Component, OnInit, inject, signal, effect } from '@angular/core';
+import { Component, OnInit, computed, effect, inject, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
+import { FormsModule } from '@angular/forms';
 import { ApiService } from '../services/api.service';
 import { SignalRService } from '../services/signalr.service';
-import { Order, OrderStatus } from '../models';
+import { Order, OrderStatus, formatCurrencyBRL, formatOrderId, parseUtcDate } from '../models';
 
 @Component({
   selector: 'app-orders-table',
   standalone: true,
-  imports: [CommonModule],
+  imports: [CommonModule, FormsModule],
   template: `
-    <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-6 shadow-xl backdrop-blur-sm">
-      <div class="flex items-center justify-between mb-4">
-        <div class="flex items-center gap-2">
-          <div class="w-7 h-7 rounded-lg bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
-            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-3 7h3m-3 4h3m-6-4h.01M9 16h.01" />
+    <div class="panel">
+      <div class="panel-head">
+        <div class="panel-title-group">
+          <span class="panel-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" />
+              <rect x="9" y="3" width="6" height="4" rx="1" />
+              <path d="M9 12h6" />
+              <path d="M9 16h4" />
             </svg>
-          </div>
-          <h3 class="font-bold text-white text-base tracking-wide">Pedidos Registrados</h3>
-          <span class="text-xs text-slate-400 font-mono bg-slate-800 px-2 py-0.5 rounded-full">
-            {{ orders().length }} pedidos
           </span>
+          <h2>Pedidos registrados</h2>
+          <span class="count-pill">{{ filteredOrders().length }}</span>
         </div>
-        <button 
-          (click)="loadOrders()" 
-          class="text-xs text-slate-400 hover:text-white transition-colors flex items-center gap-1"
-          title="Recarregar pedidos"
-        >
-          <span>↻ Atualizar</span>
-        </button>
+
+        <div class="table-tools">
+          <input
+            type="search"
+            class="search-input"
+            aria-label="Filtrar pedidos por identificador ou cliente"
+            placeholder="Consultar por ID ou cliente"
+            [ngModel]="searchTerm()"
+            (ngModelChange)="searchTerm.set($event)"
+          />
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            (click)="loadOrders()"
+            title="Recarregar pedidos"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
+              <path d="M21 3v5h-5" />
+              <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
+              <path d="M8 16H3v5" />
+            </svg>
+          </button>
+        </div>
       </div>
 
-      <div class="overflow-x-auto">
-        <table class="w-full text-left text-xs border-collapse">
+      <div class="table-scroll">
+        <table class="data-table">
           <thead>
-            <tr class="border-b border-slate-800 text-slate-400 font-medium">
-              <th class="py-3 px-3">ID (GUID)</th>
-              <th class="py-3 px-3">Cliente</th>
-              <th class="py-3 px-3">Produto</th>
-              <th class="py-3 px-3 text-center">Qtd</th>
-              <th class="py-3 px-3">Total</th>
-              <th class="py-3 px-3">Status</th>
-              <th class="py-3 px-3 text-right">Data/Hora</th>
+            <tr>
+              <th>Pedido</th>
+              <th>Cliente</th>
+              <th>Produto</th>
+              <th style="text-align: center;">Qtd</th>
+              <th>Total</th>
+              <th>Situação</th>
+              <th style="text-align: right;">Horário</th>
             </tr>
           </thead>
-          <tbody class="divide-y divide-slate-800/60 font-normal">
-            @for (order of orders(); track order.id) {
-              <tr class="hover:bg-slate-800/30 transition-colors">
-                <td class="py-2.5 px-3 font-mono text-slate-400" [title]="order.id">
-                  #{{ order.id.substring(0, 8) }}
+          <tbody>
+            @for (order of filteredOrders(); track order.id) {
+              <tr
+                (click)="selectOrder(order)"
+                [class.selected]="signalR.selectedOrderId() === order.id"
+              >
+                <td class="mono cell-nowrap" style="color: var(--ink-soft);" [title]="order.id">
+                  {{ formatId(order.id) }}
                 </td>
-                <td class="py-2.5 px-3 font-semibold text-white">
-                  {{ order.customerName }}
+                <td style="font-weight: 600;">{{ order.customerName }}</td>
+                <td class="mono cell-nowrap" style="color: var(--ink-soft);">{{ order.productId }}</td>
+                <td class="tabular cell-nowrap" style="text-align: center; font-weight: 600;">{{ order.quantity }}</td>
+                <td class="mono tabular cell-nowrap">{{ formatBRL(order.totalAmount) }}</td>
+                <td>
+                  <span class="badge" [ngClass]="getStatusBadgeClass(order.status, order.id)">
+                    {{ getStatusLabel(order.status, order.id) }}
+                  </span>
+                  @if (order.lastProcessingError) {
+                    <div class="error-note" [title]="order.lastProcessingError">
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <circle cx="12" cy="12" r="10" />
+                        <path d="M12 8v4" />
+                        <path d="M12 16h.01" />
+                      </svg>
+                      <span>{{ order.lastProcessingError }}</span>
+                    </div>
+                  }
                 </td>
-                <td class="py-2.5 px-3 font-mono text-slate-300">
-                  {{ order.productId }}
-                </td>
-                <td class="py-2.5 px-3 text-center font-bold text-white">
-                  {{ order.quantity }}
-                </td>
-                <td class="py-2.5 px-3 font-mono text-emerald-400">
-                  R$ {{ order.totalAmount | number:'1.2-2' }}
-                </td>
-                <td class="py-2.5 px-3">
-                  <div class="flex flex-col items-start gap-1">
-                    <span 
-                      class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold"
-                      [ngClass]="getStatusBadgeClass(order.status, order.id)"
-                    >
-                      <span class="w-1.5 h-1.5 rounded-full" [ngClass]="getStatusDotClass(order.status, order.id)"></span>
-                      {{ getStatusLabel(order.status, order.id) }}
-                    </span>
-                    @if (order.lastProcessingError) {
-                      <span class="text-[10px] text-rose-400 font-mono max-w-[200px] truncate" [title]="order.lastProcessingError">
-                        ⚠️ {{ order.lastProcessingError }}
-                      </span>
-                    }
-                  </div>
-                </td>
-                <td class="py-2.5 px-3 text-right text-slate-400">
-                  {{ order.createdAt | date:'HH:mm:ss dd/MM' }}
+                <td class="tabular cell-nowrap" style="text-align: right; color: var(--muted);">
+                  {{ asDate(order.createdAt) | date:'dd/MM HH:mm' }}
                 </td>
               </tr>
             } @empty {
               <tr>
-                <td colspan="7" class="py-8 text-center text-slate-500">
-                  Nenhum pedido registrado ainda. Clique em um botão de ação acima para criar o primeiro!
+                <td colspan="7">
+                  <div class="empty-state">
+                    {{ searchTerm().trim() ? 'Nenhum pedido encontrado para este filtro.' : 'Nenhum pedido registrado.' }}
+                  </div>
                 </td>
               </tr>
             }
           </tbody>
         </table>
       </div>
+
+      @if (selectedOrder(); as selected) {
+        <div class="selected-detail">
+          <div style="display: flex; flex-direction: column; gap: 0.2rem; min-width: 0;">
+            <span class="mono" style="font-weight: 600; color: var(--ink); overflow-wrap: anywhere;">
+              ID completo: {{ selected.id }}
+            </span>
+            <span style="color: var(--ink-soft);">
+              Tentativas: <strong class="tabular">{{ selected.processingAttempts ?? 0 }}</strong>
+              @if (selected.lastProcessingError) {
+                · {{ selected.lastProcessingError }}
+              }
+            </span>
+          </div>
+          <button type="button" class="btn btn-sm" (click)="signalR.selectOrder(null)">
+            Limpar seleção
+          </button>
+        </div>
+      }
     </div>
   `
 })
@@ -100,6 +134,24 @@ export class OrdersTableComponent implements OnInit {
   readonly signalR = inject(SignalRService);
 
   readonly orders = signal<Order[]>([]);
+  readonly searchTerm = signal<string>('');
+
+  readonly filteredOrders = computed(() => {
+    const query = this.searchTerm().trim().toLowerCase();
+    const list = this.orders();
+    if (!query) return list;
+    return list.filter(order =>
+      order.id.toLowerCase().includes(query) ||
+      order.customerName.toLowerCase().includes(query) ||
+      order.productId.toLowerCase().includes(query)
+    );
+  });
+
+  readonly selectedOrder = computed(() => {
+    const selectedId = this.signalR.selectedOrderId();
+    if (!selectedId) return null;
+    return this.orders().find(o => o.id === selectedId) ?? null;
+  });
 
   constructor() {
     effect(() => {
@@ -115,12 +167,32 @@ export class OrdersTableComponent implements OnInit {
   loadOrders(): void {
     this.api.getOrders().subscribe({
       next: (data) => {
-        // Sort descending by createdAt
-        const sorted = [...data].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        const sorted = [...data].sort((a, b) => (parseUtcDate(b.createdAt)?.getTime() ?? 0) - (parseUtcDate(a.createdAt)?.getTime() ?? 0));
         this.orders.set(sorted);
+        this.signalR.reconcileOrders(sorted);
+        if (!this.signalR.selectedOrderId() && sorted.length > 0) {
+          this.signalR.selectOrder(sorted[0].id);
+        }
       },
       error: (e) => console.error('Erro ao buscar pedidos:', e)
     });
+  }
+
+  selectOrder(order: Order): void {
+    const current = this.signalR.selectedOrderId();
+    this.signalR.selectOrder(current === order.id ? null : order.id);
+  }
+
+  formatId(id: string): string {
+    return formatOrderId(id);
+  }
+
+  asDate(value?: string): Date | string {
+    return parseUtcDate(value) ?? value ?? '';
+  }
+
+  formatBRL(value: number): string {
+    return formatCurrencyBRL(value);
   }
 
   getStatusLabel(status: number | string, orderId?: string): string {
@@ -128,37 +200,20 @@ export class OrdersTableComponent implements OnInit {
       return 'Pendente (na fila)';
     }
     const s = String(status).toLowerCase();
-    if (status === 0 || s === 'pending') return 'Pendente (na fila)';
-    if (status === 1 || s === 'processed') return 'Processado';
-    if (status === 2 || s === 'failed') return 'Falha (Estoque)';
+    if (status === OrderStatus.Pending || s === 'pending') return 'Pendente (na fila)';
+    if (status === OrderStatus.Processed || s === 'processed') return 'Processado';
+    if (status === OrderStatus.Failed || s === 'failed') return 'Falha (Estoque)';
     return String(status);
   }
 
   getStatusBadgeClass(status: number | string, orderId?: string): string {
     if (orderId && this.signalR.isOrderPending(orderId)) {
-      return 'bg-amber-500/20 text-amber-300 border border-amber-500/30';
+      return 'badge-amber';
     }
     const s = String(status).toLowerCase();
-    if (status === 0 || s === 'pending') {
-      return 'bg-amber-500/20 text-amber-300 border border-amber-500/30';
-    }
-    if (status === 1 || s === 'processed') {
-      return 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30';
-    }
-    if (status === 2 || s === 'failed') {
-      return 'bg-rose-500/20 text-rose-300 border border-rose-500/30';
-    }
-    return 'bg-slate-700 text-slate-300';
-  }
-
-  getStatusDotClass(status: number | string, orderId?: string): string {
-    if (orderId && this.signalR.isOrderPending(orderId)) {
-      return 'bg-amber-400 animate-pulse';
-    }
-    const s = String(status).toLowerCase();
-    if (status === 0 || s === 'pending') return 'bg-amber-400 animate-pulse';
-    if (status === 1 || s === 'processed') return 'bg-emerald-400';
-    if (status === 2 || s === 'failed') return 'bg-rose-400';
-    return 'bg-slate-400';
+    if (status === OrderStatus.Pending || s === 'pending') return 'badge-amber';
+    if (status === OrderStatus.Processed || s === 'processed') return 'badge-teal';
+    if (status === OrderStatus.Failed || s === 'failed') return 'badge-crimson';
+    return 'badge-neutral';
   }
 }

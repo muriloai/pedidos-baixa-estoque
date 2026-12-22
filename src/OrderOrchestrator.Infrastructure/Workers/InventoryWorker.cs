@@ -17,6 +17,7 @@ using OrderOrchestrator.Application.Interfaces;
 using OrderOrchestrator.Domain.Entities;
 using OrderOrchestrator.Infrastructure.Observability;
 using OrderOrchestrator.Infrastructure.Persistence;
+using OrderOrchestrator.Infrastructure.Persistence.Repositories;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
 
@@ -247,37 +248,15 @@ public class InventoryWorker : BackgroundService
             "[InventoryWorker] [Tentativa {Attempt}] Recebido evento {EventId} do pedido {OrderId} ({Quantity}x {ProductId}). TraceId: {TraceId}, SpanId: {SpanId}.",
             attempt, orderCreated.EventId, orderCreated.OrderId, orderCreated.Quantity, orderCreated.ProductId, activity?.TraceId, activity?.SpanId);
 
+        var simulatedFailure = false;
         try
         {
-            // Consultar flags de simulação no banco
             var simState = await db.SimulationStates.FirstOrDefaultAsync(stoppingToken);
-
-            // 5. Iniciar transação relacional para persistir deduplicação e baixa de forma atômica
-            await using var transaction = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, stoppingToken);
-
-            // 6. Verificar idempotência: já processamos este (ConsumerName, EventId)?
-            var alreadyProcessed = await db.ProcessedEvents.AnyAsync(
-                p => p.ConsumerName == ConsumerName && p.EventId == orderCreated.EventId,
-                stoppingToken);
-
-            if (alreadyProcessed)
-            {
-                _logger.LogInformation(
-                    "[InventoryWorker] IDEMPOTÊNCIA ACIONADA: Evento {EventId} já processado pelo consumidor {ConsumerName} para o Pedido {OrderId}. Ignorando baixa duplicada. Saldo mantido. TraceId: {TraceId}, SpanId: {SpanId}.",
-                    orderCreated.EventId, ConsumerName, orderCreated.OrderId, activity?.TraceId, activity?.SpanId);
-
-                TelemetryConstants.RecordAttempt("duplicate", orderCreated.ProductId, attempt);
-                await transaction.RollbackAsync(stoppingToken);
-
-                // ACK após confirmação de idempotência
-                await channel.BasicAckAsync(ea.DeliveryTag, multiple: false);
-                return;
-            }
 
             // SIMULAÇÃO: Falha transitória de acesso ao banco na primeira tentativa
             if (simState is { FailTransientDbOnFirstAttempt: true } && attempt == 1)
             {
-                simState.FailTransientDbOnFirstAttempt = false; // Libera automaticamente a dependência após a primeira tentativa
+                simulatedFailure = true;
                 simState.LastFaultTriggered = $"Falha transitória na tentativa 1 para o pedido {orderCreated.OrderId}";
                 simState.UpdatedAt = DateTime.UtcNow;
                 await db.SaveChangesAsync(stoppingToken);
@@ -289,39 +268,42 @@ public class InventoryWorker : BackgroundService
                 throw new InvalidOperationException("Falha transitória simulada: Conexão com o SQL Server recusada/timeout na primeira tentativa.");
             }
 
-            // Buscar dados com lock implícito na transação
-            var order = await db.Orders.FirstOrDefaultAsync(o => o.Id == orderCreated.OrderId, stoppingToken);
-            var inventory = await db.Inventories.FirstOrDefaultAsync(i => i.ProductId == orderCreated.ProductId, stoppingToken);
+            await using var transaction = await db.Database.BeginTransactionAsync(stoppingToken);
+            db.ProcessedEvents.Add(new ProcessedEvent(
+                ConsumerName, orderCreated.EventId, orderCreated.OrderId, DateTime.UtcNow));
+            // A chave única serializa dois consumidores do mesmo evento antes de alterar o saldo.
+            await db.SaveChangesAsync(stoppingToken);
 
-            if (inventory is not null && inventory.DeductStock(orderCreated.Quantity))
+            var order = await db.Orders.FindAsync([orderCreated.OrderId], stoppingToken);
+            var inventory = scope.ServiceProvider.GetRequiredService<InventoryRepository>();
+            var deducted = await inventory.TryDeductAsync(
+                orderCreated.ProductId, orderCreated.Quantity, stoppingToken);
+            var balance = await inventory.GetBalanceAsync(orderCreated.ProductId, stoppingToken);
+
+            if (deducted)
             {
                 order?.MarkAsProcessed();
-                order?.RecordProcessingAttempt(null);
-
-                // Registrar o processamento do evento para garantir idempotência atômica
-                var processedRecord = new ProcessedEvent(ConsumerName, orderCreated.EventId, orderCreated.OrderId, DateTime.UtcNow);
-                db.ProcessedEvents.Add(processedRecord);
+                order?.RecordProcessingAttempt();
+                var requeueAfterCommit = simState is { SimulatePostCommitCrash: true };
+                if (requeueAfterCommit)
+                {
+                    simState!.SimulatePostCommitCrash = false;
+                    simState.LastFaultTriggered = $"Commit sem ACK para o pedido {orderCreated.OrderId}";
+                    simState.UpdatedAt = DateTime.UtcNow;
+                }
 
                 await db.SaveChangesAsync(stoppingToken);
-
-                // Commit da transação no SQL Server
                 await transaction.CommitAsync(stoppingToken);
 
                 _logger.LogInformation(
                     "[InventoryWorker] SUCESSO: Transação comitada no banco. Pedido {OrderId} processado. Estoque restante de {ProductId}: {Balance} un. TraceId: {TraceId}, SpanId: {SpanId}.",
-                    orderCreated.OrderId, orderCreated.ProductId, inventory.AvailableQuantity, activity?.TraceId, activity?.SpanId);
+                    orderCreated.OrderId, orderCreated.ProductId, balance, activity?.TraceId, activity?.SpanId);
 
-                // SIMULAÇÃO: Queda após commit e antes do ACK
-                if (simState is { SimulatePostCommitCrash: true })
+                if (requeueAfterCommit)
                 {
-                    simState.SimulatePostCommitCrash = false; // Desativa para a próxima entrega
-                    simState.LastFaultTriggered = $"Queda simulada após commit para o pedido {orderCreated.OrderId}";
-                    simState.UpdatedAt = DateTime.UtcNow;
-                    await db.SaveChangesAsync(stoppingToken);
-
                     _logger.LogWarning(
-                        "[InventoryWorker] [QUEDA SIMULADA PÓS-COMMIT] Transação COMMITADA com sucesso no SQL Server (Saldo={Balance}), mas processo caiu ANTES do ACK! Mensagem sendo devolvida ao RabbitMQ para reentrega.",
-                        inventory.AvailableQuantity);
+                        "[InventoryWorker] [QUEDA SIMULADA PÓS-COMMIT] Transação COMMITADA com sucesso no SQL Server (Saldo={Balance}), NACK com requeue antes do ACK para simular a interrupção.",
+                        balance);
 
                     // Reenfileirar para que o RabbitMQ reentregue com o mesmo EventId
                     await channel.BasicNackAsync(ea.DeliveryTag, multiple: false, requeue: true);
@@ -338,9 +320,9 @@ public class InventoryWorker : BackgroundService
                         orderCreated.OrderId,
                         orderCreated.ProductId,
                         orderCreated.Quantity,
-                        inventory.AvailableQuantity,
+                        balance,
                         true,
-                        $"Estoque do produto {orderCreated.ProductId} atualizado! Saldo restante: {inventory.AvailableQuantity} un.",
+                        $"Estoque do produto {orderCreated.ProductId} atualizado! Saldo restante: {balance} un.",
                         stoppingToken
                     );
                 }
@@ -348,11 +330,8 @@ public class InventoryWorker : BackgroundService
             else
             {
                 // Saldo insuficiente
-                order?.MarkAsFailed($"Estoque insuficiente para {orderCreated.ProductId} (Disponível: {inventory?.AvailableQuantity ?? 0}, Solicitado: {orderCreated.Quantity}).");
+                order?.MarkAsFailed($"Estoque insuficiente para {orderCreated.ProductId} (Disponível: {balance}, Solicitado: {orderCreated.Quantity}).");
                 order?.RecordProcessingAttempt("Estoque insuficiente.");
-
-                var processedRecord = new ProcessedEvent(ConsumerName, orderCreated.EventId, orderCreated.OrderId, DateTime.UtcNow);
-                db.ProcessedEvents.Add(processedRecord);
 
                 await db.SaveChangesAsync(stoppingToken);
                 await transaction.CommitAsync(stoppingToken);
@@ -370,7 +349,7 @@ public class InventoryWorker : BackgroundService
                         orderCreated.OrderId,
                         orderCreated.ProductId,
                         orderCreated.Quantity,
-                        inventory?.AvailableQuantity ?? 0,
+                        balance,
                         false,
                         $"Estoque insuficiente para {orderCreated.ProductId}. Pedido rejeitado.",
                         stoppingToken
@@ -380,13 +359,19 @@ public class InventoryWorker : BackgroundService
         }
         catch (DbUpdateException dbEx) when (dbEx.InnerException is SqlException sqlEx && (sqlEx.Number == 2627 || sqlEx.Number == 2601))
         {
-            // Concorrência detectada: chave duplicada na tabela ProcessedEvents em caso de execução paralela simultânea
-            _logger.LogInformation(
-                "[InventoryWorker] CONCORRÊNCIA DETECTADA: Violação de chave primária para EventId {EventId}. Deduplicação paralela garantida pelo SQL Server. Enviando ACK. TraceId: {TraceId}, SpanId: {SpanId}.",
-                orderCreated.EventId, activity?.TraceId, activity?.SpanId);
-
-            TelemetryConstants.RecordAttempt("duplicate", orderCreated.ProductId, attempt);
             await channel.BasicAckAsync(ea.DeliveryTag, multiple: false);
+            TelemetryConstants.RecordAttempt("duplicate", orderCreated.ProductId, attempt);
+            _logger.LogInformation("Duplicata {EventId} do pedido {OrderId} confirmada. Reentrega: {Redelivered}.",
+                orderCreated.EventId, orderCreated.OrderId, ea.Redelivered);
+
+            await db.SimulationStates.ExecuteUpdateAsync(setters => setters
+                .SetProperty(state => state.LastFaultTriggered,
+                    $"Duplicata recebida: {orderCreated.EventId}; reentrega: {ea.Redelivered}")
+                .SetProperty(state => state.UpdatedAt, DateTime.UtcNow), stoppingToken);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // O broker recupera a entrega não confirmada quando a conexão fecha.
         }
         catch (Exception ex)
         {
@@ -425,8 +410,19 @@ public class InventoryWorker : BackgroundService
                     "[InventoryWorker] Reenfileirando evento {EventId} para reentrega (Tentativa {NextAttempt}/{MaxRetries})...",
                     orderCreated.EventId, nextAttempt, MaxRetries);
 
-                // Aguarda um pequeno backoff demonstrativo antes da reentrega
-                await Task.Delay(2500, stoppingToken);
+                if (simulatedFailure)
+                {
+                    var deadline = DateTime.UtcNow.AddMinutes(2);
+                    while (DateTime.UtcNow < deadline && await db.SimulationStates.AnyAsync(
+                        state => state.FailTransientDbOnFirstAttempt, stoppingToken))
+                    {
+                        await Task.Delay(200, stoppingToken);
+                    }
+                }
+                else
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
+                }
 
                 // Re-publicar com tentativa incrementada e trace context preservado
                 var retryProps = new BasicProperties

@@ -21,7 +21,7 @@ var builder = WebApplication.CreateBuilder(args);
 
 const string serviceName = "order-api";
 const string serviceVersion = "1.0.0";
-var otlpEndpoint = builder.Configuration["OpenTelemetry:OtlpEndpoint"] ?? "http://localhost:4317";
+var otlpEndpoint = builder.Configuration["OpenTelemetry:OtlpEndpoint"];
 
 var connectionString = builder.Configuration.GetConnectionString("DefaultConnection")
     ?? throw new InvalidOperationException("Connection string 'DefaultConnection' não encontrada.");
@@ -46,7 +46,7 @@ builder.Services.AddSignalR();
 builder.Services.AddSingleton<IEventStreamNotifier, SignalREventNotifier>();
 
 builder.Services.AddScoped<IOrderRepository, OrderRepository>();
-builder.Services.AddScoped<IInventoryRepository, InventoryRepository>();
+builder.Services.AddScoped<InventoryRepository>();
 builder.Services.AddScoped<INotificationLogRepository, NotificationLogRepository>();
 builder.Services.AddSingleton<IEventPublisher, RabbitMqPublisher>();
 
@@ -68,7 +68,8 @@ builder.Logging.AddOpenTelemetry(logging =>
     logging.SetResourceBuilder(resourceBuilder);
     logging.IncludeFormattedMessage = true;
     logging.IncludeScopes = true;
-    logging.AddOtlpExporter(opt => opt.Endpoint = new Uri(otlpEndpoint));
+    if (!string.IsNullOrWhiteSpace(otlpEndpoint))
+        logging.AddOtlpExporter(opt => opt.Endpoint = new Uri(otlpEndpoint));
 });
 
 // Configuração do OpenTelemetry Traces e Metrics
@@ -86,15 +87,17 @@ builder.Services.AddOpenTelemetry()
             {
                 options.RecordException = true;
             })
-            .AddSource(TelemetryConstants.MessagingActivitySourceName)
-            .AddOtlpExporter(opt => opt.Endpoint = new Uri(otlpEndpoint));
+            .AddSource(TelemetryConstants.MessagingActivitySourceName);
+        if (!string.IsNullOrWhiteSpace(otlpEndpoint))
+            tracing.AddOtlpExporter(opt => opt.Endpoint = new Uri(otlpEndpoint));
     })
     .WithMetrics(metrics =>
     {
         metrics
             .SetResourceBuilder(resourceBuilder)
-            .AddMeter(TelemetryConstants.InventoryMeterName)
-            .AddOtlpExporter(opt => opt.Endpoint = new Uri(otlpEndpoint));
+            .AddMeter(TelemetryConstants.InventoryMeterName);
+        if (!string.IsNullOrWhiteSpace(otlpEndpoint))
+            metrics.AddOtlpExporter(opt => opt.Endpoint = new Uri(otlpEndpoint));
     });
 
 builder.Services.AddEndpointsApiExplorer();
@@ -102,9 +105,9 @@ builder.Services.AddSwaggerGen(options =>
 {
     options.SwaggerDoc("v1", new()
     {
-        Title = "Order Orchestrator API",
+        Title = "Pedidos e Baixa de Estoque — API",
         Version = "v1",
-        Description = "Microsserviço de orquestração de pedidos com OpenTelemetry, RabbitMQ Topic Exchange e Worker desacoplado."
+        Description = "API de registro de pedidos com publicação RabbitMQ e baixa assíncrona de estoque."
     });
 });
 
@@ -161,7 +164,7 @@ app.UseCors();
 app.UseSwagger();
 app.UseSwaggerUI(options =>
 {
-    options.SwaggerEndpoint("/swagger/v1/swagger.json", "Order Orchestrator API v1");
+    options.SwaggerEndpoint("/swagger/v1/swagger.json", "Pedidos e Baixa de Estoque v1");
     options.RoutePrefix = "swagger";
 });
 
@@ -204,7 +207,7 @@ app.MapGet("/orders", async (IOrderRepository repository, CancellationToken canc
 .WithName("GetAllOrders")
 .WithSummary("Lista todos os pedidos registrados");
 
-app.MapGet("/inventory", async (IInventoryRepository repository, CancellationToken cancellationToken) =>
+app.MapGet("/inventory", async (InventoryRepository repository, CancellationToken cancellationToken) =>
 {
     var items = await repository.GetAllAsync(cancellationToken);
     return Results.Ok(items);
@@ -359,7 +362,7 @@ app.MapPost("/demo/publish-duplicate-event", async (Guid eventId, Guid orderId, 
     var evt = new OrderCreatedEvent(
         eventId,
         orderId,
-        "Cliente Teste Reenvio",
+        "Reenvio paralelo (fictício)",
         productId,
         quantity,
         quantity * 100m,

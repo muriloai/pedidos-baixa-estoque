@@ -2,37 +2,25 @@ namespace OrderOrchestrator.Infrastructure.Persistence.Repositories;
 
 using Microsoft.EntityFrameworkCore;
 using OrderOrchestrator.Domain.Entities;
-using OrderOrchestrator.Domain.Interfaces;
-using OrderOrchestrator.Infrastructure.Persistence;
 
-public class InventoryRepository : IInventoryRepository
+public sealed class InventoryRepository(AppDbContext db)
 {
-    private readonly AppDbContext _context;
+    public Task<List<Inventory>> GetAllAsync(CancellationToken cancellationToken) =>
+        db.Inventories.AsNoTracking().ToListAsync(cancellationToken);
 
-    public InventoryRepository(AppDbContext context)
+    public async Task<bool> TryDeductAsync(string productId, int quantity, CancellationToken cancellationToken)
     {
-        _context = context ?? throw new ArgumentNullException(nameof(context));
+        if (quantity <= 0)
+            return false;
+
+        // UPDATE condicional evita perder baixas de eventos diferentes para o mesmo produto.
+        return await db.Inventories
+            .Where(item => item.ProductId == productId && item.AvailableQuantity >= quantity)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(
+                item => item.AvailableQuantity, item => item.AvailableQuantity - quantity), cancellationToken) == 1;
     }
 
-    public async Task<Inventory?> GetByProductIdAsync(string productId, CancellationToken cancellationToken = default)
-    {
-        return await _context.Inventories.FirstOrDefaultAsync(i => i.ProductId == productId, cancellationToken);
-    }
-
-    public async Task UpdateAsync(Inventory inventory, CancellationToken cancellationToken = default)
-    {
-        _context.Inventories.Update(inventory);
-        await _context.SaveChangesAsync(cancellationToken);
-    }
-
-    public async Task AddAsync(Inventory inventory, CancellationToken cancellationToken = default)
-    {
-        await _context.Inventories.AddAsync(inventory, cancellationToken);
-        await _context.SaveChangesAsync(cancellationToken);
-    }
-
-    public async Task<IEnumerable<Inventory>> GetAllAsync(CancellationToken cancellationToken = default)
-    {
-        return await _context.Inventories.AsNoTracking().ToListAsync(cancellationToken);
-    }
+    public async Task<int> GetBalanceAsync(string productId, CancellationToken cancellationToken) =>
+        await db.Inventories.Where(item => item.ProductId == productId)
+            .Select(item => item.AvailableQuantity).SingleOrDefaultAsync(cancellationToken);
 }
